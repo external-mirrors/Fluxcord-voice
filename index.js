@@ -22,10 +22,14 @@ import {
 import DiscordOpus from "@discordjs/opus";
 import prism from "prism-media";
 import { PassThrough } from "node:stream";
+import { RecoveryPolicy, isLivekitTokenExpired } from "./recovery.js";
 const VERBOSE = process.env.VOICE_VERBOSE === "1";
 const FLUXER_ONLY = process.env.FLUXER_ONLY === "1";
 const EXIT_STALE_ENDPOINT = 3;
 const EXIT_STALE_TOKEN = 7;
+const VOICE_RECOVERY_TIMEOUT_MS = 30_000;
+const PUBLISH_RETRY_LIMIT = 3;
+const HEALTHY_AFTER_MS = 60_000;
 function vlog(msg) {
   if (VERBOSE) log(msg);
 }
@@ -39,7 +43,19 @@ function isStaleEndpointMessage(message) {
 }
 function isStaleTokenMessage(message) {
   const m = message.toLowerCase();
-  return m.includes("401") || m.includes("unauthorized") || m.includes("expired") || m.includes("invalid token");
+  return (
+    /\b(401|403)\b/.test(m) ||
+    m.includes("unauthorized") ||
+    m.includes("expired") ||
+    m.includes("invalid token") ||
+    m.includes("connection_not_found") ||
+    m.includes("participant_not_found") ||
+    m.includes("room_not_found") ||
+    m.includes("state_mismatch") ||
+    m.includes("duplicate_identity") ||
+    m.includes("participant_removed") ||
+    m.includes("room_deleted")
+  );
 }
 function withExitCode(error, code) {
   if (error instanceof Error) {
@@ -50,6 +66,19 @@ function withExitCode(error, code) {
 function log(msg) {
   const time = new Date().toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
   console.log(`[${time} VOICE] ${msg}`);
+}
+function sendIpcAndExit(payload, code) {
+  const exit = () => process.exit(code);
+  if (typeof process.send !== "function") {
+    exit();
+    return;
+  }
+  try {
+    process.send(payload, () => exit());
+    setTimeout(exit, 250).unref?.();
+  } catch {
+    exit();
+  }
 }
 function formatError(error) {
   if (error instanceof AggregateError) {
@@ -89,6 +118,7 @@ function parseLivekitRooms() {
           .map((entry, index) => ({
             url: entry.url,
             token: entry.token,
+            channelId: entry.channelId || "",
             label: entry.instanceId || String(index + 1),
           }));
         if (rooms.length > 0) return rooms;
@@ -97,7 +127,7 @@ function parseLivekitRooms() {
       log(`Invalid LIVEKIT_ROOMS: ${messageOf(error)}`);
     }
   }
-  return [{ url: LIVEKIT_URL, token: LIVEKIT_TOKEN, label: "default" }];
+  return [{ url: LIVEKIT_URL, token: LIVEKIT_TOKEN, channelId: "", label: "default" }];
 }
 function createStandaloneAdapter(endpoint, token, sessionId, guildId, userId) {
   return (methods) => {
@@ -342,24 +372,12 @@ async function main() {
       }
       if (newState.status !== VoiceConnectionStatus.Disconnected || reconnectingDiscordVoice) return;
       reconnectingDiscordVoice = true;
-      try {
-        log("Discord voice disconnected, attempting in-process rejoin");
-        const rejoinAccepted = discordConnection.rejoin();
-        if (!rejoinAccepted) {
-          throw new Error("Voice connection rejected rejoin");
-        }
-        await waitForDiscordReady(discordConnection, 15_000, "rejoin");
-        log("Discord voice rejoined");
-      } catch (error) {
-        const message = messageOf(error);
-        log(`Discord voice rejoin failed: ${message}`);
-        if (isStaleEndpointMessage(message)) {
-          withExitCode(error, EXIT_STALE_ENDPOINT);
-        }
-        process.exit(error.exitCode ?? 2);
-      } finally {
-        reconnectingDiscordVoice = false;
-      }
+      const detail = newState.reason ? `: ${newState.reason}` : "";
+      log(`Discord voice disconnected${detail}; requesting a fresh voice state`);
+      sendIpcAndExit(
+        { type: "voice:credentials-required", source: "discord", reason: `discord disconnected${detail}` },
+        EXIT_STALE_TOKEN,
+      );
     });
   } else {
     log("Running in Fluxer-only mode (no Discord voice connection)");
@@ -376,8 +394,20 @@ async function main() {
       connected: false,
       trackPublished: false,
       ready: false,
-      reconnecting: false,
       recoveryTimer: null,
+      credentialTimer: null,
+      healthTimer: null,
+      needsCredentials: false,
+      credentialsGeneration: 0,
+      requestId: 0,
+      awaitingCredentials: false,
+      policy: new RecoveryPolicy(),
+      publishFailures: 0,
+      publishInFlight: null,
+      connecting: false,
+      captureErrorLogged: false,
+      ignoreDisconnectUntil: 0,
+      wired: false,
     };
   });
   const anyRoomWithParticipants = () =>
@@ -475,11 +505,19 @@ async function main() {
     });
     discordPlayer = createAudioPlayer();
     discordConnection.subscribe(discordPlayer);
-    pcmPassthrough = new PassThrough();
+    const createPcmStream = () => {
+      const stream = new PassThrough();
+      stream.on("error", error => log(`Discord audio stream error: ${messageOf(error)}`));
+      return stream;
+    };
+    pcmPassthrough = createPcmStream();
     function startPlaying() {
-      pcmPassthrough = new PassThrough();
+      pcmPassthrough = createPcmStream();
       discordPlayer.play(createAudioResource(pcmPassthrough, { inputType: StreamType.Raw }));
     }
+    discordPlayer.on("error", error => {
+      log(`Discord audio player error: ${messageOf(error)}`);
+    });
     discordPlayer.on("stateChange", (_, next) => {
       if (next.status === AudioPlayerStatus.Idle) startPlaying();
     });
@@ -496,7 +534,9 @@ async function main() {
     for (const [key, reader] of [...audioReaders]) {
       if (!key.startsWith(prefix)) continue;
       try {
-        void reader.cancel();
+        Promise.resolve()
+          .then(() => reader.cancel())
+          .catch(() => {});
       } catch {}
       audioReaders.delete(key);
       fluxerBuffers.delete(key);
@@ -512,18 +552,213 @@ async function main() {
     }
     if (state.trackPublished) {
       state.ready = true;
+      state.publishFailures = 0;
       return true;
     }
+    const existingPublications = state.room.localParticipant?.trackPublications;
+    if (existingPublications) {
+      for (const publication of existingPublications.values()) {
+        if (publication.track === state.track) {
+          state.trackPublished = true;
+          state.ready = true;
+          state.publishFailures = 0;
+          return true;
+        }
+      }
+    }
+    if (state.publishInFlight) return state.publishInFlight;
+    const publishGeneration = state.credentialsGeneration;
+    state.publishInFlight = (async () => {
+      try {
+        await participant.publishTrack(state.track, createMicrophonePublishOptions());
+        if (!state.connected || state.credentialsGeneration !== publishGeneration) {
+          state.trackPublished = false;
+          state.ready = false;
+          return false;
+        }
+        state.trackPublished = true;
+        state.ready = true;
+        state.publishFailures = 0;
+        log(`[${state.label}] Published Discord audio to Fluxer (${reason})`);
+        return true;
+      } catch (error) {
+        state.ready = false;
+        const message = messageOf(error);
+        log(`[${state.label}] Couldn't publish Discord audio to Fluxer (${reason}): ${message}`);
+        if (isStaleTokenMessage(message)) {
+          requestRoomRecovery(state, `publish rejected (${message})`);
+        } else if (state.publishFailures + 1 >= PUBLISH_RETRY_LIMIT) {
+          requestRoomRecovery(state, `publish failed ${state.publishFailures + 1} times`);
+        } else {
+          state.publishFailures += 1;
+        }
+        return false;
+      } finally {
+        state.publishInFlight = null;
+      }
+    })();
+    return state.publishInFlight;
+  }
+  function requestRoomRecovery(state, reason) {
+    if (shuttingDown || state.awaitingCredentials) return;
+    state.policy.needsCredentials();
+    if (state.policy.shouldGiveUp()) {
+      log(
+        `[${state.label}] Giving up after ${state.policy.failureCount} failed recoveries (${reason})`,
+      );
+      sendIpcAndExit(
+        {
+          type: "voice:credentials-timeout",
+          roomIndex: state.index,
+          instanceId: state.label,
+          channelId: state.channelId,
+          reason,
+          requestId: state.requestId,
+        },
+        EXIT_STALE_TOKEN,
+      );
+      return;
+    }
+    if (state.healthTimer) {
+      clearTimeout(state.healthTimer);
+      state.healthTimer = null;
+    }
+    state.ready = false;
+    state.connected = false;
+    state.trackPublished = false;
+    state.needsCredentials = true;
+    state.awaitingCredentials = true;
+    state.requestId += 1;
+    if (state.credentialTimer) clearTimeout(state.credentialTimer);
+    state.credentialTimer = setTimeout(() => {
+      state.credentialTimer = null;
+      if (!state.awaitingCredentials || shuttingDown) return;
+      log(`[${state.label}] No fresh Fluxer credentials arrived; restarting bridge`);
+      sendIpcAndExit(
+        {
+          type: "voice:credentials-timeout",
+          roomIndex: state.index,
+          instanceId: state.label,
+          channelId: state.channelId,
+          reason,
+          requestId: state.requestId,
+        },
+        EXIT_STALE_TOKEN,
+      );
+    }, VOICE_RECOVERY_TIMEOUT_MS);
+    log(
+      `[${state.label}] Asking for fresh Fluxer credentials (${reason}, request ${state.requestId})`,
+    );
+    process.send?.({
+      type: "voice:credentials-required",
+      roomIndex: state.index,
+      instanceId: state.label,
+      channelId: state.channelId,
+      reason,
+      requestId: state.requestId,
+    });
+  }
+  function scheduleHealthPing(state) {
+    if (state.healthTimer) clearTimeout(state.healthTimer);
+    state.healthTimer = setTimeout(() => {
+      state.healthTimer = null;
+      if (shuttingDown || !state.connected) return;
+      if (!state.policy.markHealthy()) return;
+      log(`[${state.label}] Room healthy for ${HEALTHY_AFTER_MS / 1000}s`);
+      process.send?.({ type: "voice:healthy", roomIndex: state.index });
+    }, HEALTHY_AFTER_MS);
+  }
+  function applyRoomCredentials(rooms) {    if (!Array.isArray(rooms)) return;
+    for (const entry of rooms) {
+      if (!entry?.token || !entry?.url) continue;
+      const state =
+        roomStates.find(
+          candidate =>
+            candidate.label === entry.instanceId &&
+            (!entry.channelId || candidate.channelId === entry.channelId),
+        ) ?? roomStates.find(candidate => candidate.label === entry.instanceId);
+      if (!state) continue;
+      state.url = entry.url;
+      state.token = entry.token;
+      state.credentialsGeneration += 1;
+      state.policy.credentialsReceived();
+      state.needsCredentials = false;
+      state.awaitingCredentials = false;
+      state.publishFailures = 0;
+      if (state.credentialTimer) {
+        clearTimeout(state.credentialTimer);
+        state.credentialTimer = null;
+      }
+      log(
+        `[${state.label}] Received fresh Fluxer credentials (generation ${state.credentialsGeneration})`,
+      );
+      void connectRoom(state, "fresh credentials");
+    }
+  }
+  async function connectRoom(state, reason) {
+    if (shuttingDown || state.connected || state.connecting) return false;
+    if (state.awaitingCredentials || state.needsCredentials) return false;
+    state.connecting = true;
     try {
-      await participant.publishTrack(state.track, createMicrophonePublishOptions());
-      state.trackPublished = true;
-      state.ready = true;
-      log(`[${state.label}] Published Discord audio to Fluxer (${reason})`);
-      return true;
-    } catch (error) {
-      state.ready = false;
-      log(`[${state.label}] Couldn't publish Discord audio to Fluxer (${reason}): ${messageOf(error)}`);
-      return false;
+      if (isLivekitTokenExpired(state.token)) {
+        requestRoomRecovery(state, `token expired before ${reason}`);
+        return false;
+      }
+      if (state.requestId > 0) {
+        state.ignoreDisconnectUntil = Date.now() + 2_000;
+        state.wired = false;
+        try {
+          await state.room.disconnect();
+        } catch {}
+        state.connected = false;
+      }
+      try {
+        log(`[${state.label}] Connecting to Fluxer (${reason})`);
+        await state.room.connect(state.url, state.token, { autoSubscribe: true });
+        wireRoom(state);
+        state.connected = true;
+        state.policy.connected();
+        state.needsCredentials = false;
+        state.awaitingCredentials = false;
+        hydrateFluxerAudioTracks(state, reason);
+        if (!(await ensureFluxerTrackPublished(state, reason))) {
+          throw new Error("Failed to publish Discord audio track");
+        }
+        scheduleHealthPing(state);
+        return true;
+      } catch (error) {
+        if (shuttingDown) return false;
+        const message = messageOf(error);
+        log(`[${state.label}] Fluxer connect failed (${reason}): ${message}`);
+        state.connected = false;
+        state.ready = false;
+        state.trackPublished = false;
+        const giveUp = state.policy.connectFailed();
+        state.ignoreDisconnectUntil = Date.now() + 2_000;
+        state.wired = false;
+        try {
+          await state.room.disconnect();
+        } catch {}
+        if (giveUp) {
+          log(`[${state.label}] Giving up on this bridge process after ${state.policy.failureCount} failed connects`);
+          sendIpcAndExit(
+            {
+              type: "voice:credentials-timeout",
+              roomIndex: state.index,
+              instanceId: state.label,
+              channelId: state.channelId,
+              reason: message,
+              requestId: state.requestId,
+            },
+            EXIT_STALE_TOKEN,
+          );
+          return false;
+        }
+        requestRoomRecovery(state, `connect failed: ${message}`);
+        return false;
+      }
+    } finally {
+      state.connecting = false;
     }
   }
   function attachFluxerAudioTrack(state, track, participant, source, reason) {
@@ -641,7 +876,7 @@ async function main() {
     if (!FLUXER_ONLY && pcmPassthrough && anyRoomWithParticipants()) {
       const mixed = allFluxerFrames.length > 0 ? mixFrames(allFluxerFrames) : SILENCE;
       const buf = Buffer.from(mixed.buffer, mixed.byteOffset, mixed.byteLength);
-      if (!pcmPassthrough.writableEnded) pcmPassthrough.write(buf);
+      if (!pcmPassthrough.writableEnded && !pcmPassthrough.destroyed) pcmPassthrough.write(buf);
     }
     nextMixAt += FRAME_DURATION_MS;
     const now = Date.now();
@@ -650,6 +885,8 @@ async function main() {
   };
   mixTimer = setTimeout(mixTick, FRAME_DURATION_MS);
   function wireRoom(state) {
+    if (state.wired) return;
+    state.wired = true;
     const room = state.room;
     room.on(RoomEvent.TrackSubscribed, (track, pub, participant) => {
       attachFluxerAudioTrack(state, track, participant, pub.source ?? TrackSource.SOURCE_MICROPHONE, "track event");
@@ -659,7 +896,9 @@ async function main() {
       const key = trackKey(state, track.sid);
       const reader = audioReaders.get(key);
       if (reader) {
-        reader.cancel();
+        Promise.resolve()
+          .then(() => reader.cancel())
+          .catch(() => {});
         audioReaders.delete(key);
       }
       fluxerBuffers.delete(key);
@@ -682,13 +921,26 @@ async function main() {
       log(`[${state.label}] Track subscription failed for ${participant?.identity ?? trackSid}: ${reason ?? "unknown"}`);
     });
     room.on(RoomEvent.LocalTrackPublished, () => {
+      if (!state.connected) return;
       state.trackPublished = true;
+      state.ready = true;
+      state.publishFailures = 0;
       log(`[${state.label}] Fluxer accepted the Discord audio track`);
+    });
+    room.on(RoomEvent.LocalTrackRepublished, () => {
+      if (!state.connected) return;
+      state.trackPublished = true;
+      state.ready = true;
+      state.publishFailures = 0;
+      log(`[${state.label}] Fluxer re-published the Discord audio track after reconnect`);
     });
     room.on(RoomEvent.LocalTrackUnpublished, () => {
       state.trackPublished = false;
       state.ready = false;
       log(`[${state.label}] Fluxer unpublished the Discord audio track`);
+      if (!shuttingDown) {
+        void ensureFluxerTrackPublished(state, "track unpublished");
+      }
     });
     room.on(RoomEvent.Connected, () => {
       state.connected = true;
@@ -700,12 +952,19 @@ async function main() {
       state.connected = false;
       state.trackPublished = false;
       state.ready = false;
+      if (state.healthTimer) {
+        clearTimeout(state.healthTimer);
+        state.healthTimer = null;
+      }
       resetFluxerRemoteAudioState(state);
       if (state.recoveryTimer) clearTimeout(state.recoveryTimer);
-      state.recoveryTimer = null;
+      state.recoveryTimer = setTimeout(() => {
+        state.recoveryTimer = null;
+        if (shuttingDown) return;
+        requestRoomRecovery(state, "LiveKit reconnect timed out");
+      }, VOICE_RECOVERY_TIMEOUT_MS);
       log(`[${state.label}] Fluxer room reconnecting`);
-    });
-    room.on(RoomEvent.Reconnected, async () => {
+    });    room.on(RoomEvent.Reconnected, async () => {
       if (state.recoveryTimer) {
         clearTimeout(state.recoveryTimer);
         state.recoveryTimer = null;
@@ -717,6 +976,8 @@ async function main() {
       hydrateFluxerAudioTracks(state, "reconnect");
       if (!(await ensureFluxerTrackPublished(state, "reconnect"))) {
         log(`[${state.label}] Failed to restore Discord audio track after LiveKit reconnect`);
+      } else {
+        scheduleHealthPing(state);
       }
     });
     room.on(RoomEvent.Disconnected, (reason) => {
@@ -724,43 +985,55 @@ async function main() {
         clearTimeout(state.recoveryTimer);
         state.recoveryTimer = null;
       }
+      if (state.healthTimer) {
+        clearTimeout(state.healthTimer);
+        state.healthTimer = null;
+      }
       state.connected = false;
       state.trackPublished = false;
       state.ready = false;
       resetFluxerRemoteAudioState(state);
       const detail = reason ? `: ${reason}` : "";
       log(`[${state.label}] Fluxer room disconnected${detail}`);
-      if (shuttingDown || state.reconnecting) return;
-      state.reconnecting = true;
-      void (async () => {
-        try {
-          log(`[${state.label}] Attempting in-process Fluxer room reconnect after hard disconnect`);
-          await room.connect(state.url, state.token, { autoSubscribe: true });
-          hydrateFluxerAudioTracks(state, "hard reconnect");
-          if (!(await ensureFluxerTrackPublished(state, "hard reconnect"))) {
-            throw new Error("Failed to restore Discord audio track after hard Fluxer reconnect");
-          }
-          state.connected = true;
-          log(
-            `[${state.label}] Fluxer room reconnected after hard disconnect (${room.remoteParticipants.size} remote participant${room.remoteParticipants.size === 1 ? "" : "s"})`,
-          );
-        } catch (error) {
-          const message = messageOf(error);
-          log(`[${state.label}] Fluxer reconnect failed: ${message}`);
-          if (isStaleTokenMessage(message)) {
-            process.exit(EXIT_STALE_TOKEN);
-          }
-          process.exit(6);
-        } finally {
-          state.reconnecting = false;
-        }
-      })();
+      if (shuttingDown) return;
+      if (Date.now() < state.ignoreDisconnectUntil) {
+        return;
+      }
+      requestRoomRecovery(state, `room disconnected${detail}`);
+    });
+    room.on(RoomEvent.ParticipantConnected, participant => {
+      clearTimeout(startupTimeout);
+      log(
+        `[${state.label}] Fluxer participant connected: ${participant?.identity ?? "unknown"} (count=${room.remoteParticipants.size})`
+      );
+      hydrateFluxerAudioTracks(state, "participant connected");
+      notifyFluxerPresence();
+    });
+    room.on(RoomEvent.ParticipantDisconnected, () => {
+      if (state.connected) {
+        log(`[${state.label}] Fluxer participant count is now ${room.remoteParticipants.size}`);
+      }
+      notifyFluxerPresence();
     });
   }
+  let startupTimeout = null;
   for (const state of roomStates) wireRoom(state);
+  process.on("message", message => {
+    if (message?.type === "voice:credentials") {
+      applyRoomCredentials(message.rooms);
+    }
+  });
   for (const state of roomStates) log(`Connecting to Fluxer at ${state.url} (${state.label})`);
   try {
-    await Promise.all(roomStates.map(state => state.room.connect(state.url, state.token, { autoSubscribe: true })));
+    await Promise.all(
+      roomStates.map(async state => {
+        if (isLivekitTokenExpired(state.token)) {
+          throw withExitCode(new Error(`LiveKit token already expired at startup (${state.label})`), EXIT_STALE_TOKEN);
+        }
+        await state.room.connect(state.url, state.token, { autoSubscribe: true });
+        state.connected = true;
+      }),
+    );
   } catch (error) {
     const message = messageOf(error);
     log(`Fluxer connect failed: ${message}`);
@@ -770,18 +1043,23 @@ async function main() {
   for (const state of roomStates) {
     hydrateFluxerAudioTracks(state, "initial connect");
     state.connected = true;
-    if (!(await ensureFluxerTrackPublished(state, "initial connect"))) {
+      if (!(await ensureFluxerTrackPublished(state, "initial connect"))) {
       throw new Error(`Failed to publish Discord audio track to Fluxer (${state.label})`);
     }
+    state.policy.connected();
   }
   log(`Fluxer connected (${roomStates.length} room${roomStates.length === 1 ? "" : "s"})`);
   process.send?.("bridge-ready");
-  let startupTimeout = null;
+  const heartbeat = setInterval(() => {
+    if (shuttingDown) return;
+    process.send?.("bridge-ping");
+  }, 15_000);
   async function shutdown() {
     if (shuttingDown) return;
     shuttingDown = true;
     log("Shutting down");
     if (mixTimer) clearTimeout(mixTimer);
+    if (heartbeat) clearInterval(heartbeat);
     if (discordRecoveryTimer) clearTimeout(discordRecoveryTimer);
     if (discordSpeakingSweep) clearInterval(discordSpeakingSweep);
     for (const timer of subscriptionIdleTimers.values()) clearTimeout(timer);
@@ -789,6 +1067,8 @@ async function main() {
     if (startupTimeout) clearTimeout(startupTimeout);
     for (const state of roomStates) {
       if (state.recoveryTimer) clearTimeout(state.recoveryTimer);
+      if (state.credentialTimer) clearTimeout(state.credentialTimer);
+      if (state.healthTimer) clearTimeout(state.healthTimer);
     }
     for (const userId of [...activeSubscriptions]) {
       cleanupDiscordSubscription(userId);
@@ -799,6 +1079,11 @@ async function main() {
   }
   process.on("SIGTERM", shutdown);
   process.on("SIGINT", shutdown);
+  process.on("disconnect", () => {
+    if (shuttingDown) return;
+    log("Parent process disconnected; shutting down to avoid an orphaned bridge");
+    void shutdown();
+  });
   function notifyFluxerPresence() {
     if (anyRoomWithParticipants()) process.send?.("fluxer-joined");
     else process.send?.("fluxer-empty");
@@ -806,22 +1091,6 @@ async function main() {
   startupTimeout = setTimeout(() => {
     if (!anyRoomWithParticipants()) process.send?.("fluxer-empty");
   }, 10_000);
-  for (const state of roomStates) {
-    state.room.on(RoomEvent.ParticipantConnected, participant => {
-      clearTimeout(startupTimeout);
-      log(
-        `[${state.label}] Fluxer participant connected: ${participant?.identity ?? "unknown"} (count=${state.room.remoteParticipants.size})`
-      );
-      hydrateFluxerAudioTracks(state, "participant connected");
-      notifyFluxerPresence();
-    });
-    state.room.on(RoomEvent.ParticipantDisconnected, () => {
-      if (state.connected) {
-        log(`[${state.label}] Fluxer participant count is now ${state.room.remoteParticipants.size}`);
-      }
-      notifyFluxerPresence();
-    });
-  }
 }
 main().catch((e) => {
   log(`Fatal: ${formatError(e)}`);
